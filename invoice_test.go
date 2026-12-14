@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const testInvoiceUUID = "abc123def4567890"
+const testInvoiceUUID = "550e8400-e29b-41d4-a716-446655440000"
 
 func TestInvoiceService_List(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,19 +51,29 @@ func TestInvoiceService_List(t *testing.T) {
 
 func TestInvoiceService_GetRejectsInvalidID(t *testing.T) {
 	calls := 0
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(NextNumberResponse{NextNumber: "FV/2025/11/002"})
+	c := newTestClient("key", WithHTTPClient(&http.Client{
+		Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			return regressionResponse(r, http.StatusOK, http.NoBody), nil
+		}),
 	}))
-	defer ts.Close()
-
-	c := newTestClient("key", WithBaseURL(ts.URL))
 	defer c.Close()
 
-	for _, id := range []string{"", "next_number", "next_number.json", "../next_number", "1/next_number", "invoice id", "invoice_id", "-1", "invoice-"} {
+	for _, id := range []string{
+		"", "foo", "abc-xyz", "abc123def4567890", "next_number",
+		"next_number.json", "../next_number", "1/next_number",
+		"invoice id", "invoice_id", "-1", "invoice-", "123a",
+		"550e8400-e29b-41d4-a716-44665544000",
+		"550e8400e29b41d4a716446655440000",
+		"550e8400-e29b-41d4-a716-44665544000g",
+		"550e8400-e29b-41d4-a716-446655440000-",
+	} {
+		before := calls
 		if _, err := c.Invoices.Get(context.Background(), id); err == nil {
 			t.Errorf("Get(%q) accepted invalid identifier", id)
+		}
+		if calls != before {
+			t.Errorf("Get(%q) made %d requests", id, calls-before)
 		}
 	}
 	if calls != 0 {
@@ -72,13 +82,15 @@ func TestInvoiceService_GetRejectsInvalidID(t *testing.T) {
 }
 
 func TestInvoiceService_GetAcceptsUUIDAndNumericID(t *testing.T) {
-	const uuid = "550e8400-e29b-41d4-a716-446655440000"
 	cases := []struct {
 		id   string
 		path string
 	}{
-		{id: uuid, path: "/v3/invoices/" + uuid + ".json"},
-		{id: "12345", path: "/v3/invoices/12345.json"},
+		{id: testInvoiceUUID, path: "/v3/invoices/" + testInvoiceUUID + ".json"},
+		{id: "ABCDEF01-2345-6789-ABCD-EF0123456789", path: "/v3/invoices/ABCDEF01-2345-6789-ABCD-EF0123456789.json"},
+		{id: "00000000-0000-0000-0000-000000000000", path: "/v3/invoices/00000000-0000-0000-0000-000000000000.json"},
+		{id: "0", path: "/v3/invoices/0.json"},
+		{id: "000123", path: "/v3/invoices/000123.json"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.id, func(t *testing.T) {
@@ -87,7 +99,7 @@ func TestInvoiceService_GetAcceptsUUIDAndNumericID(t *testing.T) {
 					t.Errorf("expected path %q, got %s", tc.path, r.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(Invoice{ID: 1, UUID: uuid})
+				_ = json.NewEncoder(w).Encode(Invoice{ID: 1, UUID: testInvoiceUUID})
 			}))
 			defer ts.Close()
 

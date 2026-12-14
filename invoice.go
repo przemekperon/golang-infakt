@@ -382,24 +382,46 @@ func (s *InvoiceService) Get(ctx context.Context, uuid string) (*Invoice, error)
 	return &invoice, nil
 }
 
-// validateInvoiceID accepts UUID-like hyphenated tokens and numeric IDs while
-// rejecting path metacharacters and non-invoice action routes (for example
-// next_number).
+// validateInvoiceID accepts only decimal numeric IDs or canonical
+// 8-4-4-4-12 UUIDs with hex digits in any case. The numeric form is kept as a
+// string without parsing, so zero and leading zeros are preserved. UUID
+// version and variant bits are not checked.
 func validateInvoiceID(id string) error {
 	if id == "" {
 		return fmt.Errorf("infakt: invalid invoice ID: must not be empty")
 	}
+	if isDecimalInvoiceID(id) || isCanonicalInvoiceUUID(id) {
+		return nil
+	}
+	return fmt.Errorf("infakt: invalid invoice ID %q: expected UUID or numeric ID", id)
+}
+
+func isDecimalInvoiceID(id string) bool {
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalInvoiceUUID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
 	for i := 0; i < len(id); i++ {
 		c := id[i]
-		if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
 			continue
 		}
-		if c == '-' && i > 0 && i+1 < len(id) && id[i-1] != '-' && id[i+1] != '-' {
-			continue
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
 		}
-		return fmt.Errorf("infakt: invalid invoice ID %q: expected UUID or numeric ID", id)
 	}
-	return nil
+	return true
 }
 
 // Create creates a new [Invoice] from the supplied prototype and returns
@@ -481,9 +503,9 @@ func (s *InvoiceService) MarkAsPaid(ctx context.Context, uuid, paidDate string, 
 }
 
 // SendByEmailOptions captures the optional parameters of
-// [InvoiceService.SendByEmail]. Each field is optional: zero values cause
-// the SDK to omit the corresponding key and let the inFakt server apply
-// its defaults.
+// [InvoiceService.SendByEmail]. Empty PrintType is sent as
+// [PDFDocumentTypeOriginal] by the SDK; zero values for the remaining fields
+// omit the corresponding key and let the inFakt server apply its defaults.
 type SendByEmailOptions struct {
 	// PrintType selects the document variant to attach. Allowed values
 	// per https://docs.infakt.pl: "original", "duplicate", "copy".

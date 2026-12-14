@@ -201,12 +201,12 @@ func ExampleInvoiceService_List() {
 }
 
 func ExampleInvoiceService_Get() {
-	body := `{"id":7,"uuid":"abcdef0123456789","number":"FV/7/2026","gross_price":9999,"status":"sent"}`
+	body := `{"id":7,"uuid":"550e8400-e29b-41d4-a716-446655440000","number":"FV/7/2026","gross_price":9999,"status":"sent"}`
 	client, srv := newMockClient(jsonHandler(body))
 	defer srv.Close()
 	defer client.Close()
 
-	inv, err := client.Invoices.Get(context.Background(), "abcdef0123456789")
+	inv, err := client.Invoices.Get(context.Background(), "550e8400-e29b-41d4-a716-446655440000")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -488,7 +488,7 @@ func Example_errorHandling() {
 	defer srv.Close()
 	defer client.Close()
 
-	_, err := client.Invoices.Get(context.Background(), "missing-uuid")
+	_, err := client.Invoices.Get(context.Background(), "11111111-1111-1111-1111-111111111111")
 	if err == nil {
 		log.Fatal("expected error")
 	}
