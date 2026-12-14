@@ -20,7 +20,9 @@ const MaxPageLimit = 100
 // [ProductListOptions]) so callers can set them alongside resource-specific
 // filters.
 type ListOptions struct {
-	// Offset is the zero-based index of the first record to return.
+	// Offset is the zero-based index of the first record to return. When
+	// Limit is positive and Offset is zero, offset=0 is sent explicitly
+	// unless the base URL already contains an offset parameter.
 	Offset int `json:"offset,omitempty"`
 	// Limit is the number of records per page; values are clamped to
 	// [MaxPageLimit] (100) before the request.
@@ -82,6 +84,9 @@ func addOptions(s string, opts *ListOptions) (string, error) {
 	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
+		if opts.Offset == 0 && !q.Has("offset") {
+			q.Set("offset", "0")
+		}
 	}
 	if opts.Order != "" {
 		q.Set("order", opts.Order)
