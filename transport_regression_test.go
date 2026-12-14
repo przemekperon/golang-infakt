@@ -623,12 +623,13 @@ func TestBaseURLValidation(t *testing.T) {
 func TestBaseURLErrorDoesNotLeakCredentials(t *testing.T) {
 	const fakeURL = "http://fake-user:fake-password@example.invalid"
 	for _, tc := range []struct {
-		name   string
-		raw    string
-		reason string
+		name     string
+		raw      string
+		reason   string
+		sentinel bool
 	}{
-		{name: "parse error", raw: fakeURL + "/%zz", reason: "invalid base URL"},
-		{name: "malformed userinfo escape", raw: "http://fake-user%zz:fake-password@example.invalid/v3", reason: "invalid base URL"},
+		{name: "parse error", raw: fakeURL + "/%zz", reason: "invalid base URL", sentinel: true},
+		{name: "malformed userinfo escape", raw: "http://fake-user%zz:fake-password@example.invalid/v3", reason: "invalid base URL", sentinel: true},
 		{name: "missing host", raw: "http://fake-user:fake-password@/v3", reason: "host is required"},
 		{name: "wrong scheme", raw: "ftp://fake-user:fake-password@example.invalid", reason: "scheme must be http or https"},
 	} {
@@ -659,6 +660,18 @@ func TestBaseURLErrorDoesNotLeakCredentials(t *testing.T) {
 			var urlErr *url.Error
 			if errors.As(err, &urlErr) {
 				t.Fatalf("error exposes *url.Error with URL: %v", err)
+			}
+			if tc.sentinel {
+				if !errors.Is(err, errInvalidBaseURL) || err != errInvalidBaseURL {
+					t.Fatalf("error = %v, want errInvalidBaseURL sentinel", err)
+				}
+				if errors.Unwrap(err) != nil {
+					t.Fatalf("error wraps a cause: %v", err)
+				}
+				var escapeErr url.EscapeError
+				if errors.As(err, &escapeErr) {
+					t.Fatalf("error contains url.EscapeError: %v", err)
+				}
 			}
 			if !strings.Contains(err.Error(), tc.reason) {
 				t.Fatalf("error missing reason %q: %v", tc.reason, err)

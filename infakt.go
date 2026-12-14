@@ -515,19 +515,59 @@ func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
 		return time.Duration(seconds) * time.Second, true
 	}
 
-	for _, layout := range []string{
-		http.TimeFormat,
-		"Monday, 02-Jan-06 15:04:05 GMT",
-		time.ANSIC,
-	} {
-		retryAt, err := time.Parse(layout, val)
-		if err == nil {
-			delay := retryAt.Sub(now)
-			if delay < 0 {
-				return 0, true
-			}
-			return delay, true
+	for _, layout := range []string{http.TimeFormat, time.ANSIC} {
+		if retryAt, err := time.Parse(layout, val); err == nil {
+			return retryDelay(retryAt, now)
 		}
 	}
+	if retryAt, ok := parseRFC850Time(val, now); ok {
+		return retryDelay(retryAt, now)
+	}
 	return 0, false
+}
+
+func retryDelay(retryAt, now time.Time) (time.Duration, bool) {
+	delay := retryAt.Sub(now)
+	if delay < 0 {
+		return 0, true
+	}
+	return delay, true
+}
+
+// parseRFC850Time parses an RFC 850 HTTP-date with a literal GMT zone. Its
+// two-digit year expands to the latest year with the same final two digits
+// whose UTC timestamp is no later than fifty years after now.
+func parseRFC850Time(val string, now time.Time) (time.Time, bool) {
+	parsed, err := time.Parse("Monday, 02-Jan-06 15:04:05 GMT", val)
+	if err != nil {
+		return time.Time{}, false
+	}
+	hour, minute, second := parsed.Clock()
+	month, day := parsed.Month(), parsed.Day()
+	yy := parsed.Year() % 100
+
+	limit := now.UTC().AddDate(50, 0, 0)
+	year := limit.Year()
+	year -= ((year-yy)%100 + 100) % 100
+
+	candidate, ok := utcDate(year, month, day, hour, minute, second)
+	if !ok {
+		return time.Time{}, false
+	}
+	if candidate.After(limit) {
+		candidate, ok = utcDate(year-100, month, day, hour, minute, second)
+		if !ok {
+			return time.Time{}, false
+		}
+	}
+	return candidate, true
+}
+
+func utcDate(year int, month time.Month, day, hour, minute, second int) (time.Time, bool) {
+	t := time.Date(year, month, day, hour, minute, second, 0, time.UTC)
+	if t.Year() != year || t.Month() != month || t.Day() != day ||
+		t.Hour() != hour || t.Minute() != minute || t.Second() != second {
+		return time.Time{}, false
+	}
+	return t, true
 }

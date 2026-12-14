@@ -289,3 +289,67 @@ func TestParseRetryAfter(t *testing.T) {
 		})
 	}
 }
+
+func TestParseRetryAfterRFC850YearWindow(t *testing.T) {
+	const rfc850GMT = "Monday, 02-Jan-06 15:04:05 GMT"
+	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	limit := now.AddDate(50, 0, 0)
+	laterClock := time.Date(2050, time.June, 1, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		now       time.Time
+		val       string
+		expected  time.Duration
+		ok        bool
+		overLimit bool
+	}{
+		{
+			name:      "2026 year 69 expands to 2069",
+			now:       now,
+			val:       time.Date(2069, time.January, 2, 3, 4, 5, 0, time.UTC).Format(rfc850GMT),
+			ok:        true,
+			overLimit: true,
+		},
+		{
+			name:      "exact 50 year boundary accepted",
+			now:       now,
+			val:       limit.Format(rfc850GMT),
+			ok:        true,
+			overLimit: true,
+		},
+		{
+			name:     "just beyond 50 year boundary falls back to past",
+			now:      now,
+			val:      limit.Add(time.Second).Format(rfc850GMT),
+			expected: 0,
+			ok:       true,
+		},
+		{
+			name: "Feb 29 in non leap expanded year rejected",
+			now:  laterClock,
+			val:  "Tuesday, 29-Feb-00 00:00:00 GMT",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := parseRetryAfterHeader(tt.val, tt.now)
+			if ok != tt.ok {
+				t.Fatalf("ok=%v, want %v", ok, tt.ok)
+			}
+			if !ok {
+				return
+			}
+			if tt.overLimit {
+				if got <= maxRetryAfterWait {
+					t.Fatalf("expected over-limit duration, got %v", got)
+				}
+				return
+			}
+			if got != tt.expected {
+				t.Errorf("expected %v, got %v", tt.expected, got)
+			}
+		})
+	}
+}
