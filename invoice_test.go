@@ -49,6 +49,61 @@ func TestInvoiceService_List(t *testing.T) {
 	}
 }
 
+func TestInvoiceService_GetRejectsInvalidID(t *testing.T) {
+	calls := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(NextNumberResponse{NextNumber: "FV/2025/11/002"})
+	}))
+	defer ts.Close()
+
+	c := newTestClient("key", WithBaseURL(ts.URL))
+	defer c.Close()
+
+	for _, id := range []string{"", "next_number", "next_number.json", "../next_number", "1/next_number", "invoice id", "invoice_id", "-1", "invoice-"} {
+		if _, err := c.Invoices.Get(context.Background(), id); err == nil {
+			t.Errorf("Get(%q) accepted invalid identifier", id)
+		}
+	}
+	if calls != 0 {
+		t.Fatalf("invalid identifiers made %d requests", calls)
+	}
+}
+
+func TestInvoiceService_GetAcceptsUUIDAndNumericID(t *testing.T) {
+	const uuid = "550e8400-e29b-41d4-a716-446655440000"
+	cases := []struct {
+		id   string
+		path string
+	}{
+		{id: uuid, path: "/v3/invoices/" + uuid + ".json"},
+		{id: "12345", path: "/v3/invoices/12345.json"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.id, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != tc.path {
+					t.Errorf("expected path %q, got %s", tc.path, r.URL.Path)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(Invoice{ID: 1, UUID: uuid})
+			}))
+			defer ts.Close()
+
+			c := newTestClient("key", WithBaseURL(ts.URL))
+			defer c.Close()
+			invoice, err := c.Invoices.Get(context.Background(), tc.id)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if invoice.ID != 1 {
+				t.Errorf("expected invoice ID 1, got %d", invoice.ID)
+			}
+		})
+	}
+}
+
 func TestInvoiceService_Get(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v3/invoices/"+testInvoiceUUID+".json" {
