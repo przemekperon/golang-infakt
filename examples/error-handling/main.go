@@ -52,7 +52,7 @@ func demoNotFound(client *infakt.Client) {
 	_, err := client.Invoices.Get(ctx, missingInvoiceUUID)
 	switch {
 	case err == nil:
-		fmt.Println("unexpected: invoice id=1 actually exists.")
+		fmt.Printf("unexpected: invoice %s exists.\n", missingInvoiceUUID)
 	case errors.Is(err, infakt.ErrNotFound):
 		fmt.Println("invoice not found, as expected (errors.Is(err, infakt.ErrNotFound) == true)")
 	default:
@@ -70,7 +70,7 @@ func demoTypedError(client *infakt.Client) {
 
 	_, err := client.Invoices.Get(ctx, missingInvoiceUUID)
 	if err == nil {
-		fmt.Println("unexpected: invoice id=1 actually exists; nothing to introspect.")
+		fmt.Printf("unexpected: invoice %s exists; nothing to introspect.\n", missingInvoiceUUID)
 		return
 	}
 
