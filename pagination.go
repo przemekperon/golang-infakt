@@ -21,8 +21,7 @@ const MaxPageLimit = 100
 // filters.
 type ListOptions struct {
 	// Offset is the zero-based index of the first record to return. When
-	// Limit is positive and Offset is zero, offset=0 is sent explicitly
-	// unless the base URL already contains an offset parameter.
+	// Limit is positive and Offset is zero, offset=0 is sent explicitly.
 	Offset int `json:"offset,omitempty"`
 	// Limit is the number of records per page; values are clamped to
 	// [MaxPageLimit] (100) before the request.
