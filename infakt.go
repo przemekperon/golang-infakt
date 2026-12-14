@@ -31,6 +31,11 @@ const (
 	initialRetryWait  = 500 * time.Millisecond
 )
 
+var (
+	errInvalidBaseURL = errors.New("infakt: invalid base URL")
+	errInvalidQuery   = errors.New("infakt: invalid query encoding")
+)
+
 // Client manages communication with the inFakt API.
 //
 // A Client is safe for concurrent use across goroutines once it has been
@@ -110,14 +115,7 @@ func WithBaseURL(baseURL string) Option {
 func parseBaseURL(rawURL string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		var urlErr *url.Error
-		for errors.As(err, &urlErr) {
-			if urlErr.Err == nil {
-				return nil, errors.New("infakt: invalid base URL")
-			}
-			err = urlErr.Err
-		}
-		return nil, fmt.Errorf("infakt: invalid base URL: %w", err)
+		return nil, errInvalidBaseURL
 	}
 	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
 		return nil, errors.New("infakt: invalid base URL: scheme must be http or https")
@@ -294,6 +292,9 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body inter
 	if err != nil {
 		return nil, fmt.Errorf("infakt: invalid path %q: %w", path, err)
 	}
+	if err := validateQueryEncoding(u.RawQuery); err != nil {
+		return nil, err
+	}
 
 	var buf io.Reader
 	if body != nil {
@@ -430,6 +431,11 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 	if err := c.validateBaseURL(); err != nil {
 		return nil, err
 	}
+	if req.URL != nil {
+		if err := validateQueryEncoding(req.URL.RawQuery); err != nil {
+			return nil, err
+		}
+	}
 	wait := initialRetryWait
 	rateRetried := false
 	for attempt := 0; ; attempt++ {
@@ -488,10 +494,18 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 	}
 }
 
+func validateQueryEncoding(rawQuery string) error {
+	if _, err := url.QueryUnescape(rawQuery); err != nil {
+		return errInvalidQuery
+	}
+	return nil
+}
+
 // parseRetryAfterHeader parses an RFC 9110 Retry-After value, which is either
-// delay-seconds or an HTTP-date. The bool reports whether the value was valid.
-// Values above maxRetryAfterWait are represented as maxRetryAfterWait plus one
-// second because callers only need to distinguish waits within the limit.
+// delay-seconds or an HTTP-date (IMF-fixdate, RFC 850 GMT, or asctime-date).
+// The bool reports whether the value was valid. Values above maxRetryAfterWait
+// are represented as maxRetryAfterWait plus one second because callers only
+// need to distinguish waits within the limit.
 func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
 	val = strings.TrimSpace(val)
 	if val == "" {
@@ -513,13 +527,19 @@ func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
 		return time.Duration(seconds) * time.Second, true
 	}
 
-	retryAt, err := http.ParseTime(val)
-	if err != nil {
-		return 0, false
+	for _, layout := range []string{
+		http.TimeFormat,
+		"Monday, 02-Jan-06 15:04:05 GMT",
+		time.ANSIC,
+	} {
+		retryAt, err := time.Parse(layout, val)
+		if err == nil {
+			delay := retryAt.Sub(now)
+			if delay < 0 {
+				return 0, true
+			}
+			return delay, true
+		}
 	}
-	delay := retryAt.Sub(now)
-	if delay < 0 {
-		return 0, true
-	}
-	return delay, true
+	return 0, false
 }

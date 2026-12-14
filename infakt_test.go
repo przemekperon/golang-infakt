@@ -234,6 +234,7 @@ func TestErrorResponse_IncludesContext(t *testing.T) {
 
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	const rfc850GMT = "Monday, 02-Jan-06 15:04:05 GMT"
 	tests := []struct {
 		name      string
 		val       string
@@ -256,8 +257,14 @@ func TestParseRetryAfter(t *testing.T) {
 		{name: "negative value", val: "-1"},
 		{name: "fractional value", val: "1.5"},
 		{name: "plus sign", val: "+5"},
-		{name: "future HTTP date", val: now.Add(15 * time.Second).UTC().Format(http.TimeFormat), expected: 15 * time.Second, ok: true},
-		{name: "past HTTP date", val: now.Add(-time.Minute).UTC().Format(http.TimeFormat), ok: true},
+		{name: "future IMF-fixdate", val: now.Add(15 * time.Second).UTC().Format(http.TimeFormat), expected: 15 * time.Second, ok: true},
+		{name: "past IMF-fixdate", val: now.Add(-time.Minute).UTC().Format(http.TimeFormat), ok: true},
+		{name: "future RFC 850 GMT", val: now.Add(20 * time.Second).UTC().Format(rfc850GMT), expected: 20 * time.Second, ok: true},
+		{name: "past RFC 850 GMT", val: now.Add(-time.Minute).UTC().Format(rfc850GMT), ok: true},
+		{name: "RFC 850 UTC rejected", val: now.Add(20 * time.Second).UTC().Format(time.RFC850)},
+		{name: "RFC 850 PST rejected", val: "Friday, 02-Jan-26 03:04:25 PST"},
+		{name: "future asctime", val: now.Add(25 * time.Second).UTC().Format(time.ANSIC), expected: 25 * time.Second, ok: true},
+		{name: "past asctime", val: now.Add(-time.Minute).UTC().Format(time.ANSIC), ok: true},
 		{name: "invalid HTTP date", val: "Wed, 21 Oct 2015 07:28:00 XYZ"},
 	}
 
