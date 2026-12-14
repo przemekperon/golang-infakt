@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -109,13 +110,20 @@ func WithBaseURL(baseURL string) Option {
 func parseBaseURL(rawURL string) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return nil, fmt.Errorf("infakt: invalid base URL %q: %w", rawURL, err)
+		var urlErr *url.Error
+		for errors.As(err, &urlErr) {
+			if urlErr.Err == nil {
+				return nil, errors.New("infakt: invalid base URL")
+			}
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("infakt: invalid base URL: %w", err)
 	}
 	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
-		return nil, fmt.Errorf("infakt: invalid base URL %q: scheme must be http or https", rawURL)
+		return nil, errors.New("infakt: invalid base URL: scheme must be http or https")
 	}
 	if u.Hostname() == "" {
-		return nil, fmt.Errorf("infakt: invalid base URL %q: host is required", rawURL)
+		return nil, errors.New("infakt: invalid base URL: host is required")
 	}
 	return u, nil
 }
@@ -453,32 +461,21 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 			(req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
 			return resp, nil
 		}
-		var delay time.Duration
-		retryAfter, hasRetryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
+		delay := wait
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if rateRetried {
 				return resp, nil
 			}
 			rateRetried = true
-			if hasRetryAfter {
-				if retryAfter > maxRetryAfterWait {
-					return resp, nil
-				}
-				delay = retryAfter
-			} else {
-				delay = parseRetryAfter(resp.Header.Get("Retry-After"))
-			}
+			delay = time.Second
 		} else {
-			backoff := wait
 			wait *= 2
-			if hasRetryAfter {
-				if retryAfter > maxRetryAfterWait {
-					return resp, nil
-				}
-				delay = retryAfter
-			} else {
-				delay = backoff
+		}
+		if retryAfter, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()); ok {
+			if retryAfter > maxRetryAfterWait {
+				return resp, nil
 			}
+			delay = retryAfter
 		}
 		_ = resp.Body.Close()
 		timer := time.NewTimer(delay)
@@ -509,7 +506,11 @@ func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
 		}
 	}
 	if allDigits {
-		return parseDelaySeconds(val), true
+		seconds, err := strconv.ParseUint(val, 10, 64)
+		if err != nil || seconds > uint64(maxRetryAfterWait/time.Second) {
+			return maxRetryAfterWait + time.Second, true
+		}
+		return time.Duration(seconds) * time.Second, true
 	}
 
 	retryAt, err := http.ParseTime(val)
@@ -521,31 +522,4 @@ func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
 		return 0, true
 	}
 	return delay, true
-}
-
-func parseDelaySeconds(val string) time.Duration {
-	maxSeconds := int64(maxRetryAfterWait / time.Second)
-	var seconds int64
-	for i := 0; i < len(val); i++ {
-		digit := int64(val[i] - '0')
-		if seconds > (maxSeconds-digit)/10 {
-			return maxRetryAfterWait + time.Second
-		}
-		seconds = seconds*10 + digit
-	}
-	return time.Duration(seconds) * time.Second
-}
-
-// parseRetryAfter parses the Retry-After header value into a duration. A
-// missing or invalid value falls back to one second and values above the wait
-// limit are capped at maxRetryAfterWait.
-func parseRetryAfter(val string) time.Duration {
-	delay, ok := parseRetryAfterHeader(val, time.Now())
-	if !ok {
-		return time.Second
-	}
-	if delay > maxRetryAfterWait {
-		return maxRetryAfterWait
-	}
-	return delay
 }

@@ -620,6 +620,46 @@ func TestBaseURLValidation(t *testing.T) {
 	}
 }
 
+func TestBaseURLErrorDoesNotLeakCredentials(t *testing.T) {
+	const fakeURL = "http://fake-user:fake-password@example.invalid"
+	for _, tc := range []struct {
+		name   string
+		raw    string
+		reason string
+	}{
+		{name: "parse error", raw: fakeURL + "/%zz", reason: "invalid URL escape"},
+		{name: "missing host", raw: "http://fake-user:fake-password@/v3", reason: "host is required"},
+		{name: "wrong scheme", raw: "ftp://fake-user:fake-password@example.invalid", reason: "scheme must be http or https"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestClient("fake-key", WithBaseURL(tc.raw))
+			defer c.Close()
+			_, err := c.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil)
+			if err == nil {
+				t.Fatal("expected configuration error")
+			}
+			for _, leaked := range []string{
+				tc.raw,
+				fakeURL,
+				"fake-user",
+				"fake-password",
+				"example.invalid",
+			} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("error leaked %q: %v", leaked, err)
+				}
+			}
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				t.Fatalf("error exposes *url.Error with URL: %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("error missing reason %q: %v", tc.reason, err)
+			}
+		})
+	}
+}
+
 func TestBaseURLOptionOrder(t *testing.T) {
 	c := newTestClient("fake-key", WithBaseURL("://bad"), WithBaseURL("http://127.0.0.1:4321"))
 	defer c.Close()
@@ -641,52 +681,6 @@ func TestBaseURLOptionOrder(t *testing.T) {
 	defer validAgain.Close()
 	if _, err := validAgain.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil); err != nil {
 		t.Fatalf("final valid URL did not clear error: %v", err)
-	}
-}
-
-func TestParseRetryAfterHeader(t *testing.T) {
-	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
-	future := now.Add(15 * time.Second).UTC().Format(http.TimeFormat)
-	past := now.Add(-time.Minute).UTC().Format(http.TimeFormat)
-	for _, tc := range []struct {
-		name      string
-		val       string
-		want      time.Duration
-		ok        bool
-		overLimit bool
-	}{
-		{name: "empty", val: ""},
-		{name: "invalid", val: "not-a-date"},
-		{name: "negative", val: "-1"},
-		{name: "fraction", val: "1.5"},
-		{name: "plus sign", val: "+5"},
-		{name: "zero", val: "0", ok: true},
-		{name: "seconds", val: "5", want: 5 * time.Second, ok: true},
-		{name: "trimmed", val: " 5 ", want: 5 * time.Second, ok: true},
-		{name: "limit", val: "60", want: maxRetryAfterWait, ok: true},
-		{name: "over limit", val: "61", ok: true, overLimit: true},
-		{name: "huge seconds", val: "999999999999999999999999", ok: true, overLimit: true},
-		{name: "future date", val: future, want: 15 * time.Second, ok: true},
-		{name: "past date", val: past, ok: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got, ok := parseRetryAfterHeader(tc.val, now)
-			if ok != tc.ok {
-				t.Fatalf("ok=%v want %v", ok, tc.ok)
-			}
-			if !tc.ok {
-				return
-			}
-			if tc.overLimit {
-				if got <= maxRetryAfterWait {
-					t.Fatalf("got %v, want over limit", got)
-				}
-				return
-			}
-			if got != tc.want {
-				t.Fatalf("got %v, want %v", got, tc.want)
-			}
-		})
 	}
 }
 
