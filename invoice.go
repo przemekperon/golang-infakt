@@ -177,7 +177,8 @@ type PaymentOnline struct {
 // KsefData carries KSeF (Krajowy System e-Faktur) integration metadata
 // returned by the API for invoices that have been pushed to or pulled from
 // KSeF. Refer to https://docs.infakt.pl ("KSeF") for the per-field
-// semantics; the SDK preserves the raw payload as-is.
+// semantics. This struct models only the known fields; unrecognized response
+// fields are not preserved.
 type KsefData struct {
 	Status          string `json:"status,omitempty"`
 	ReferenceNumber string `json:"reference_number,omitempty"`
@@ -357,9 +358,14 @@ func (s *InvoiceService) List(ctx context.Context, opts *InvoiceListOptions) ([]
 	return root.Entities, &root.MetaInfo, nil
 }
 
-// Get returns a single [Invoice] by UUID or numeric ID encoded as a string. Returns [ErrNotFound] (wrapped in
-// an [*ErrorResponse]) if no invoice exists with that UUID.
+// Get returns a single [Invoice] by UUID or numeric ID encoded as a string.
+// Invalid identifiers are rejected locally so reserved action routes such as
+// next_number cannot be interpreted as an invoice lookup. Returns [ErrNotFound]
+// (wrapped in an [*ErrorResponse]) if no invoice exists with that UUID.
 func (s *InvoiceService) Get(ctx context.Context, uuid string) (*Invoice, error) {
+	if err := validateInvoiceID(uuid); err != nil {
+		return nil, err
+	}
 	path := fmt.Sprintf("/%s/invoices/%s.json", apiVersion, url.PathEscape(uuid))
 
 	req, err := s.client.newRequest(ctx, http.MethodGet, path, nil)
@@ -374,6 +380,49 @@ func (s *InvoiceService) Get(ctx context.Context, uuid string) (*Invoice, error)
 	}
 
 	return &invoice, nil
+}
+
+// validateInvoiceID accepts only decimal numeric IDs or canonical
+// 8-4-4-4-12 UUIDs with hex digits in any case. The numeric form is kept as a
+// string without parsing, so zero and leading zeros are preserved. UUID
+// version and variant bits are not checked.
+func validateInvoiceID(id string) error {
+	if id == "" {
+		return fmt.Errorf("infakt: invalid invoice ID: must not be empty")
+	}
+	if isDecimalInvoiceID(id) || isCanonicalInvoiceUUID(id) {
+		return nil
+	}
+	return fmt.Errorf("infakt: invalid invoice ID %q: expected UUID or numeric ID", id)
+}
+
+func isDecimalInvoiceID(id string) bool {
+	for i := 0; i < len(id); i++ {
+		if id[i] < '0' || id[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isCanonicalInvoiceUUID(id string) bool {
+	if len(id) != 36 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // Create creates a new [Invoice] from the supplied prototype and returns
@@ -455,9 +504,9 @@ func (s *InvoiceService) MarkAsPaid(ctx context.Context, uuid, paidDate string, 
 }
 
 // SendByEmailOptions captures the optional parameters of
-// [InvoiceService.SendByEmail]. Each field is optional: zero values cause
-// the SDK to omit the corresponding key and let the inFakt server apply
-// its defaults.
+// [InvoiceService.SendByEmail]. Empty PrintType is sent as
+// [PDFDocumentTypeOriginal] by the SDK; zero values for the remaining fields
+// omit the corresponding key and let the inFakt server apply its defaults.
 type SendByEmailOptions struct {
 	// PrintType selects the document variant to attach. Allowed values
 	// per https://docs.infakt.pl: "original", "duplicate", "copy".
@@ -474,8 +523,9 @@ type SendByEmailOptions struct {
 }
 
 // SendByEmail delivers an [Invoice] by email via
-// /invoices/{uuid}/deliver_via_email.json. Pass nil to use server defaults
-// (original PDF, account locale, stored client email).
+// /invoices/{uuid}/deliver_via_email.json. Passing nil uses the SDK defaults:
+// the SDK sets print_type to original, while locale, recipient, and send_copy
+// are omitted so the server applies its defaults.
 func (s *InvoiceService) SendByEmail(ctx context.Context, uuid string, opts *SendByEmailOptions) error {
 	path := fmt.Sprintf("/%s/invoices/%s/deliver_via_email.json", apiVersion, url.PathEscape(uuid))
 

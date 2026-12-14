@@ -3,6 +3,7 @@ package infakt
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -120,6 +121,40 @@ func TestProductService_Update(t *testing.T) {
 
 	if product.Name != "Updated Product" {
 		t.Errorf("expected Name %q, got %q", "Updated Product", product.Name)
+	}
+}
+
+func TestProductService_NilRequestSendsNoRequest(t *testing.T) {
+	ctx := context.Background()
+	var requested bool
+	c := newTestClient("key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(*http.Request) (*http.Response, error) {
+		requested = true
+		return nil, errors.New("unexpected request")
+	})}))
+	defer c.Close()
+
+	tests := []struct {
+		name string
+		call func() (*Product, error)
+	}{
+		{name: "Create", call: func() (*Product, error) { return c.Products.Create(ctx, nil) }},
+		{name: "Update", call: func() (*Product, error) { return c.Products.Update(ctx, 10, nil) }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requested = false
+			product, err := tt.call()
+			if err == nil {
+				t.Fatal("expected error for nil request")
+			}
+			if product != nil {
+				t.Errorf("expected nil product, got %+v", product)
+			}
+			if requested {
+				t.Error("nil request reached the transport")
+			}
+		})
 	}
 }
 

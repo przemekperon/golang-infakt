@@ -20,7 +20,8 @@ const MaxPageLimit = 100
 // [ProductListOptions]) so callers can set them alongside resource-specific
 // filters.
 type ListOptions struct {
-	// Offset is the zero-based index of the first record to return.
+	// Offset is the zero-based index of the first record to return. When
+	// Limit is positive and Offset is zero, offset=0 is sent explicitly.
 	Offset int `json:"offset,omitempty"`
 	// Limit is the number of records per page; values are clamped to
 	// [MaxPageLimit] (100) before the request.
@@ -42,23 +43,22 @@ type ListOptions struct {
 
 // MetaInfo contains pagination metadata returned in the JSON envelope of
 // every List response. It is paired with the entity slice; together they
-// allow callers to drive offset/limit pagination loops by consulting
-// [MetaInfo.TotalCount] and the cursor URLs in [MetaInfo.Next] /
-// [MetaInfo.Previous]. See also [ListOptions].
+// allow callers to drive offset/limit pagination loops using
+// [ListOptions.Offset], [ListOptions.Limit], [MetaInfo.TotalCount], and
+// the entity slice itself. See also [ListOptions].
 type MetaInfo struct {
 	// Count is the number of entities returned in the current page.
 	Count int `json:"count"`
 	// TotalCount is the total number of entities matching the query
 	// across all pages.
 	TotalCount int `json:"total_count"`
-	// Next is an opaque cursor URL for the next page, or the empty
-	// string when there is no next page. Treat this value as opaque —
-	// the SDK does not parse it, and callers typically advance pages
-	// by incrementing [ListOptions.Offset] instead.
+	// Next is the raw cursor URL returned by the API for the next page.
+	// It can be non-empty even on the last or an empty page, so its value
+	// must not be used alone to determine whether more entities exist.
+	// Treat it as opaque; the SDK does not parse it.
 	Next string `json:"next"`
-	// Previous is an opaque cursor URL for the previous page, or the
-	// empty string when on the first page. As with [MetaInfo.Next],
-	// treat the value as opaque.
+	// Previous is the raw cursor URL returned by the API for the previous
+	// page. Treat it as opaque; the SDK does not parse it.
 	Previous string `json:"previous"`
 }
 
@@ -83,6 +83,9 @@ func addOptions(s string, opts *ListOptions) (string, error) {
 	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
+		if opts.Offset == 0 && !q.Has("offset") {
+			q.Set("offset", "0")
+		}
 	}
 	if opts.Order != "" {
 		q.Set("order", opts.Order)

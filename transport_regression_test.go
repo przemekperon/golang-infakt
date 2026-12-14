@@ -576,3 +576,371 @@ func TestRedirectHistoryMutationCannotChangeOrigin(t *testing.T) {
 		t.Fatalf("source requests=%d target requests=%d callbacks=%d", sourceCalls, targetCalls, callbacks)
 	}
 }
+
+func TestBaseURLValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"relative", "api.example.com"},
+		{"scheme relative", "//api.example.com"},
+		{"unsupported scheme", "ftp://api.example.com"},
+		{"non-http opaque", "mailto:user@example.com"},
+		{"missing host http", "http://"},
+		{"missing host https path", "https:///v3"},
+		{"missing hostname port", "http://:8080"},
+		{"spaces", "http://exa mple.com"},
+		{"malformed", "http://[::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int32
+			c := newTestClient("fake-key", WithBaseURL(tc.raw), WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&calls, 1)
+				return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{}`))), nil
+			})}))
+			defer c.Close()
+
+			if _, err := c.newRequest(context.Background(), http.MethodGet, "/v3/vat_rates.json", nil); err == nil {
+				t.Fatalf("newRequest accepted invalid base URL %q", tc.raw)
+			}
+			// Even a prebuilt request must not reach the transport with an
+			// invalid client base URL configured.
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.invalid/test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.do(req, nil); err == nil {
+				t.Fatalf("do accepted invalid base URL %q", tc.raw)
+			}
+			if atomic.LoadInt32(&calls) != 0 {
+				t.Fatalf("transport called %d times", calls)
+			}
+		})
+	}
+}
+
+func TestBaseURLErrorDoesNotLeakCredentials(t *testing.T) {
+	const fakeURL = "http://fake-user:fake-password@example.invalid"
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		reason   string
+		sentinel bool
+	}{
+		{name: "parse error", raw: fakeURL + "/%zz", reason: "invalid base URL", sentinel: true},
+		{name: "malformed userinfo escape", raw: "http://fake-user%zz:fake-password@example.invalid/v3", reason: "invalid base URL", sentinel: true},
+		{name: "missing host", raw: "http://fake-user:fake-password@/v3", reason: "host is required"},
+		{name: "wrong scheme", raw: "ftp://fake-user:fake-password@example.invalid", reason: "scheme must be http or https"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int32
+			c := newTestClient("fake-key", WithBaseURL(tc.raw), WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&calls, 1)
+				return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{}`))), nil
+			})}))
+			defer c.Close()
+			_, err := c.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil)
+			if err == nil {
+				t.Fatal("expected configuration error")
+			}
+			for _, leaked := range []string{
+				tc.raw,
+				fakeURL,
+				"fake-user",
+				"fake-password",
+				"example.invalid",
+				"%zz",
+				"invalid URL escape",
+			} {
+				if strings.Contains(err.Error(), leaked) {
+					t.Fatalf("error leaked %q: %v", leaked, err)
+				}
+			}
+			var urlErr *url.Error
+			if errors.As(err, &urlErr) {
+				t.Fatalf("error exposes *url.Error with URL: %v", err)
+			}
+			if tc.sentinel {
+				if !errors.Is(err, errInvalidBaseURL) || err != errInvalidBaseURL {
+					t.Fatalf("error = %v, want errInvalidBaseURL sentinel", err)
+				}
+				if errors.Unwrap(err) != nil {
+					t.Fatalf("error wraps a cause: %v", err)
+				}
+				var escapeErr url.EscapeError
+				if errors.As(err, &escapeErr) {
+					t.Fatalf("error contains url.EscapeError: %v", err)
+				}
+			}
+			if !strings.Contains(err.Error(), tc.reason) {
+				t.Fatalf("error missing reason %q: %v", tc.reason, err)
+			}
+			req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.invalid/test", nil)
+			if reqErr != nil {
+				t.Fatal(reqErr)
+			}
+			if err := c.do(req, nil); err == nil {
+				t.Fatal("do accepted invalid base URL")
+			}
+			if atomic.LoadInt32(&calls) != 0 {
+				t.Fatalf("transport called %d times", calls)
+			}
+		})
+	}
+}
+
+func TestBaseURLOptionOrder(t *testing.T) {
+	c := newTestClient("fake-key", WithBaseURL("://bad"), WithBaseURL("http://127.0.0.1:4321"))
+	defer c.Close()
+	req, err := c.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil)
+	if err != nil {
+		t.Fatalf("later valid URL did not override error: %v", err)
+	}
+	if req.URL.Scheme != "http" || req.URL.Host != "127.0.0.1:4321" || req.URL.Path != "/v3/test.json" {
+		t.Fatalf("unexpected URL %s", req.URL)
+	}
+
+	invalidLast := newTestClient("fake-key", WithBaseURL("http://127.0.0.1:4321"), WithBaseURL("ftp://example.com"))
+	defer invalidLast.Close()
+	if _, err := invalidLast.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil); err == nil {
+		t.Fatal("later invalid URL did not override earlier valid URL")
+	}
+
+	validAgain := newTestClient("fake-key", WithBaseURL("://bad"), WithBaseURL("ftp://example.com"), WithBaseURL("http://127.0.0.1:4321"))
+	defer validAgain.Close()
+	if _, err := validAgain.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil); err != nil {
+		t.Fatalf("final valid URL did not clear error: %v", err)
+	}
+}
+
+func TestRetryAfterHonoredForRetryableReads(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		header func() string
+	}{
+		{name: "429 seconds zero", status: http.StatusTooManyRequests, header: func() string { return "0" }},
+		{name: "429 past date", status: http.StatusTooManyRequests, header: func() string {
+			return time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+		}},
+		{name: "503 seconds zero", status: http.StatusServiceUnavailable, header: func() string { return "0" }},
+		{name: "503 past date", status: http.StatusServiceUnavailable, header: func() string {
+			return time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+		}},
+		{name: "500 past date", status: http.StatusInternalServerError, header: func() string {
+			return time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					resp := regressionResponse(r, tc.status, io.NopCloser(strings.NewReader(`{"error":"retry me"}`)))
+					resp.Header.Set("Retry-After", tc.header())
+					return resp, nil
+				}
+				return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
+			})}))
+			defer c.Close()
+			req, _ := c.newRequest(context.Background(), http.MethodGet, "/test", nil)
+			if err := c.do(req, nil); err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			if calls != 2 {
+				t.Fatalf("calls=%d want 2", calls)
+			}
+		})
+	}
+}
+
+func TestRetryAfterBeyondLimitReturnsOriginalResponse(t *testing.T) {
+	longSeconds := "61"
+	longDate := time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)
+	for _, tc := range []struct {
+		name   string
+		status int
+		header string
+	}{
+		{name: "503 seconds", status: http.StatusServiceUnavailable, header: longSeconds},
+		{name: "503 date", status: http.StatusServiceUnavailable, header: longDate},
+		{name: "429 seconds", status: http.StatusTooManyRequests, header: longSeconds},
+		{name: "429 date", status: http.StatusTooManyRequests, header: longDate},
+		{name: "500 seconds", status: http.StatusInternalServerError, header: longSeconds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				resp := regressionResponse(r, tc.status, io.NopCloser(strings.NewReader(`{"error":"original"}`)))
+				resp.Header.Set("Retry-After", tc.header)
+				return resp, nil
+			})}))
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			req, _ := c.newRequest(ctx, http.MethodGet, "/test", nil)
+			err := c.do(req, nil)
+			var apiErr *ErrorResponse
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status || apiErr.Message != "original" {
+				t.Fatalf("expected original API response, got %v", err)
+			}
+			if calls != 1 {
+				t.Fatalf("calls=%d want 1", calls)
+			}
+		})
+	}
+}
+
+func TestRetryAfterNeverRetriesWritesOrPDF(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		for _, kind := range []string{"write", "pdf"} {
+			t.Run(strings.Join([]string{http.StatusText(status), kind}, "/"), func(t *testing.T) {
+				var calls int32
+				c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+					atomic.AddInt32(&calls, 1)
+					resp := regressionResponse(r, status, io.NopCloser(strings.NewReader(`{"error":"ambiguous"}`)))
+					resp.Header.Set("Retry-After", "0")
+					return resp, nil
+				})}))
+				defer c.Close()
+				var err error
+				if kind == "pdf" {
+					_, err = c.Invoices.GetPDF(context.Background(), "test", "", "")
+				} else {
+					req, _ := c.newRequest(context.Background(), http.MethodPost, "/v3/clients.json", map[string]string{"name": "x"})
+					err = c.do(req, nil)
+				}
+				var apiErr *ErrorResponse
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+					t.Fatalf("expected original API error, got %v", err)
+				}
+				if atomic.LoadInt32(&calls) != 1 {
+					t.Fatalf("calls=%d want 1", calls)
+				}
+			})
+		}
+	}
+}
+
+func TestMalformedBaseURLQueryRejectedBeforeSend(t *testing.T) {
+	var calls int32
+	c := NewClient("fake-key",
+		WithRateLimit(0),
+		WithBaseURL("https://example.test?foo=%GG"),
+		WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&calls, 1)
+			return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{}`))), nil
+		})}),
+	)
+	defer c.Close()
+
+	_, _, err := c.Invoices.List(context.Background(), nil)
+	if !errors.Is(err, errInvalidQuery) {
+		t.Fatalf("List error = %v, want fixed query error", err)
+	}
+	for _, leaked := range []string{"foo=%GG", "%GG"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("List error leaked %q: %v", leaked, err)
+		}
+	}
+	if atomic.LoadInt32(&calls) != 0 {
+		t.Fatalf("transport called %d times", calls)
+	}
+}
+
+func TestBaseURLQueryAcceptsSemicolon(t *testing.T) {
+	var calls int32
+	c := NewClient("fake-key",
+		WithRateLimit(0),
+		WithBaseURL("https://example.test?filter=active;sort=name"),
+		WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&calls, 1)
+			return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{"entities":[]}`))), nil
+		})}),
+	)
+	defer c.Close()
+
+	if _, _, err := c.Invoices.List(context.Background(), nil); err != nil {
+		t.Fatalf("semicolon base URL rejected: %v", err)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("calls=%d want 1", calls)
+	}
+}
+
+func TestRetryAfterDelayExceedsDefaultBackoff(t *testing.T) {
+	var calls int32
+	var first, second time.Time
+	c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			first = time.Now()
+			resp := regressionResponse(r, http.StatusServiceUnavailable, io.NopCloser(strings.NewReader(`{"error":"retry later"}`)))
+			resp.Header.Set("Retry-After", "1")
+			return resp, nil
+		default:
+			second = time.Now()
+			return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
+		}
+	})}))
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := c.newRequest(ctx, http.MethodGet, "/test", nil)
+	if err := c.do(req, nil); err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if atomic.LoadInt32(&calls) != 2 {
+		t.Fatalf("calls=%d want 2", calls)
+	}
+	if elapsed := second.Sub(first); elapsed < time.Second {
+		t.Fatalf("second attempt after %v, want at least 1s", elapsed)
+	}
+}
+
+func TestRetryFallbackWithoutValidRetryAfter(t *testing.T) {
+	nonGMT := time.Now().Add(time.Minute).UTC().Format(time.RFC850)
+	for _, tc := range []struct {
+		name   string
+		header string
+		set    bool
+	}{
+		{name: "missing header"},
+		{name: "invalid header", header: "not-a-date", set: true},
+		{name: "RFC 850 non-GMT header", header: nonGMT, set: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int32
+			var first, second time.Time
+			c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				switch atomic.AddInt32(&calls, 1) {
+				case 1:
+					first = time.Now()
+					resp := regressionResponse(r, http.StatusServiceUnavailable, io.NopCloser(strings.NewReader(`{"error":"retry later"}`)))
+					if tc.set {
+						resp.Header.Set("Retry-After", tc.header)
+					}
+					return resp, nil
+				default:
+					second = time.Now()
+					return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
+				}
+			})}))
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req, _ := c.newRequest(ctx, http.MethodGet, "/test", nil)
+			if err := c.do(req, nil); err != nil {
+				t.Fatalf("request failed: %v", err)
+			}
+			if atomic.LoadInt32(&calls) != 2 {
+				t.Fatalf("calls=%d want 2", calls)
+			}
+			if elapsed := second.Sub(first); elapsed < initialRetryWait {
+				t.Fatalf("fallback attempt after %v, want at least %v", elapsed, initialRetryWait)
+			}
+		})
+	}
+}

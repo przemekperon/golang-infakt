@@ -31,6 +31,11 @@ const (
 	initialRetryWait  = 500 * time.Millisecond
 )
 
+var (
+	errInvalidBaseURL = errors.New("infakt: invalid base URL")
+	errInvalidQuery   = errors.New("infakt: invalid query encoding")
+)
+
 // Client manages communication with the inFakt API.
 //
 // A Client is safe for concurrent use across goroutines once it has been
@@ -45,6 +50,7 @@ const (
 // `defer client.Close()` after construction.
 type Client struct {
 	baseURL    *url.URL
+	baseURLErr error
 	apiKey     string
 	httpClient *http.Client
 	userAgent  string
@@ -85,17 +91,42 @@ type Option func(*Client)
 // [Client] at a mock or staging server during tests; production code should
 // rely on the default URL ("https://api.infakt.pl").
 //
-// If baseURL fails to parse, the existing default is preserved. Pair with
+// The URL must be absolute, use the http or https scheme, and include a host.
+// An invalid URL is not silently replaced by production: requests fail with a
+// configuration error before anything is sent. Options apply in order, so a
+// later valid [WithBaseURL] clears an earlier error, while a later invalid one
+// prevents requests even when an earlier URL was valid. Pair with
 // [WithHTTPClient] to fully customize transport behavior. To target the
 // official inFakt sandbox, prefer [WithSandbox] over passing the URL
 // manually.
 func WithBaseURL(baseURL string) Option {
 	return func(c *Client) {
-		u, err := url.Parse(baseURL)
-		if err == nil {
-			c.baseURL = u
+		u, err := parseBaseURL(baseURL)
+		if err != nil {
+			c.baseURL = nil
+			c.baseURLErr = err
+			return
 		}
+		c.baseURL = u
+		c.baseURLErr = nil
 	}
+}
+
+func parseBaseURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, errInvalidBaseURL
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return nil, errors.New("infakt: invalid base URL: scheme must be http or https")
+	}
+	if u.Hostname() == "" {
+		return nil, errors.New("infakt: invalid base URL: host is required")
+	}
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return nil, errInvalidQuery
+	}
+	return u, nil
 }
 
 // WithSandbox points the [Client] at the inFakt sandbox environment
@@ -191,7 +222,10 @@ func NewClient(apiKey string, opts ...Option) *Client {
 	userCheckRedirect := httpClient.CheckRedirect
 	// SDK requests start at baseURL. Keep its origin outside the mutable
 	// request history passed to user callbacks throughout a redirect chain.
-	origin := *c.baseURL
+	var origin url.URL
+	if c.baseURL != nil {
+		origin = *c.baseURL
+	}
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) == 0 || req.URL == nil || !sameOrigin(&origin, req.URL) {
 			return errors.New("infakt: redirect to a different origin is not allowed")
@@ -237,8 +271,22 @@ func (c *Client) Close() {
 	}
 }
 
+// validateBaseURL reports a configuration error recorded by [WithBaseURL].
+func (c *Client) validateBaseURL() error {
+	if c.baseURLErr != nil {
+		return c.baseURLErr
+	}
+	if c.baseURL == nil {
+		return errors.New("infakt: base URL is not configured")
+	}
+	return nil
+}
+
 // newRequest creates an API request.
 func (c *Client) newRequest(ctx context.Context, method, path string, body interface{}) (*http.Request, error) {
+	if err := c.validateBaseURL(); err != nil {
+		return nil, err
+	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
@@ -380,6 +428,9 @@ func retryAllowed(req *http.Request, status int) bool {
 // GetBody a consumed body cannot be replayed, so the original response is
 // returned for normal API error handling instead of retrying it.
 func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
+	if err := c.validateBaseURL(); err != nil {
+		return nil, err
+	}
 	wait := initialRetryWait
 	rateRetried := false
 	for attempt := 0; ; attempt++ {
@@ -417,12 +468,15 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 				return resp, nil
 			}
 			rateRetried = true
-			delay = parseRetryAfter(resp.Header.Get("Retry-After"))
-			if delay > maxRetryAfterWait {
-				delay = maxRetryAfterWait
-			}
+			delay = time.Second
 		} else {
 			wait *= 2
+		}
+		if retryAfter, ok := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now()); ok {
+			if retryAfter > maxRetryAfterWait {
+				return resp, nil
+			}
+			delay = retryAfter
 		}
 		_ = resp.Body.Close()
 		timer := time.NewTimer(delay)
@@ -435,21 +489,85 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// parseRetryAfter parses the Retry-After header value into a duration.
-func parseRetryAfter(val string) time.Duration {
+// parseRetryAfterHeader parses an RFC 9110 Retry-After value, which is either
+// delay-seconds or an HTTP-date (IMF-fixdate, RFC 850 GMT, or asctime-date).
+// The bool reports whether the value was valid. Values above maxRetryAfterWait
+// are represented as maxRetryAfterWait plus one second because callers only
+// need to distinguish waits within the limit.
+func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
+	val = strings.TrimSpace(val)
 	if val == "" {
-		return time.Second
+		return 0, false
 	}
 
-	if seconds, err := strconv.Atoi(val); err == nil {
-		if seconds <= 0 {
-			return 0
+	allDigits := true
+	for i := 0; i < len(val); i++ {
+		if val[i] < '0' || val[i] > '9' {
+			allDigits = false
+			break
 		}
-		if seconds > int(maxRetryAfterWait/time.Second) {
-			return maxRetryAfterWait
+	}
+	if allDigits {
+		seconds, err := strconv.ParseUint(val, 10, 64)
+		if err != nil || seconds > uint64(maxRetryAfterWait/time.Second) {
+			return maxRetryAfterWait + time.Second, true
 		}
-		return time.Duration(seconds) * time.Second
+		return time.Duration(seconds) * time.Second, true
 	}
 
-	return time.Second
+	for _, layout := range []string{http.TimeFormat, time.ANSIC} {
+		if retryAt, err := time.Parse(layout, val); err == nil {
+			return retryDelay(retryAt, now)
+		}
+	}
+	if retryAt, ok := parseRFC850Time(val, now); ok {
+		return retryDelay(retryAt, now)
+	}
+	return 0, false
+}
+
+func retryDelay(retryAt, now time.Time) (time.Duration, bool) {
+	delay := retryAt.Sub(now)
+	if delay < 0 {
+		return 0, true
+	}
+	return delay, true
+}
+
+// parseRFC850Time parses an RFC 850 HTTP-date with a literal GMT zone. Its
+// two-digit year expands to the latest year with the same final two digits
+// whose UTC timestamp is no later than fifty years after now.
+func parseRFC850Time(val string, now time.Time) (time.Time, bool) {
+	parsed, err := time.Parse("Monday, 02-Jan-06 15:04:05 GMT", val)
+	if err != nil {
+		return time.Time{}, false
+	}
+	hour, minute, second := parsed.Clock()
+	month, day := parsed.Month(), parsed.Day()
+	yy := parsed.Year() % 100
+
+	limit := now.UTC().AddDate(50, 0, 0)
+	year := limit.Year()
+	year -= ((year-yy)%100 + 100) % 100
+
+	candidate, ok := utcDate(year, month, day, hour, minute, second)
+	if !ok {
+		return time.Time{}, false
+	}
+	if candidate.After(limit) {
+		candidate, ok = utcDate(year-100, month, day, hour, minute, second)
+		if !ok {
+			return time.Time{}, false
+		}
+	}
+	return candidate, true
+}
+
+func utcDate(year int, month time.Month, day, hour, minute, second int) (time.Time, bool) {
+	t := time.Date(year, month, day, hour, minute, second, 0, time.UTC)
+	if t.Year() != year || t.Month() != month || t.Day() != day ||
+		t.Hour() != hour || t.Minute() != minute || t.Second() != second {
+		return time.Time{}, false
+	}
+	return t, true
 }

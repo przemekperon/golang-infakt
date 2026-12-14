@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — next minor release (0.3.0)
+## [Unreleased]
+
+## [1.0.0] - 2026-12-14
 
 ### Breaking changes and migration
 
@@ -32,6 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redirects must stay on the same origin, with no HTTPS downgrade. A supplied
   `http.Client` is copied, retaining its configuration and stricter redirect
   callback without mutating the caller's client.
+- `WithBaseURL` no longer falls back to the production API on invalid
+  configuration. Requests fail locally until a valid base URL is configured.
+- `Invoices.Get` requires a canonical UUID or a numeric ID encoded as a string.
+  `Products.Create` and `Products.Update` reject nil requests locally.
 
 ### Added
 
@@ -52,9 +58,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Invoice response decoding preserves string document markings and payment /
   share extensions. VAT and flat-rate income-tax comments now use distinct
   terminology.
-- Get/Update documentation accepts either numeric invoice IDs (as strings) or
-  UUIDs, without changing action or PDF endpoints. Historical entries below
-  describe earlier releases and are retained unchanged.
+- Retryable reads respect `Retry-After` seconds or HTTP dates on 429 and 5xx,
+  returning the original response if the requested delay exceeds 60 seconds.
+- List methods send `offset=0` when a positive limit is supplied for the first
+  page. Stop pagination on an empty page or when the reported total is reached;
+  a non-empty `MetaInfo.Next` can still be present on the last page.
 - Requirements now match the existing Go 1.24 module directive and CI matrix.
 
 ## [0.2.0] - 2026-06-17
@@ -237,7 +245,8 @@ Product write paths; consult the migration notes below before upgrading.
 - Comprehensive package documentation and runnable examples
 - GitHub Actions CI with Go 1.22/1.23 matrix testing and golangci-lint
 
-[Unreleased]: https://github.com/przemekperon/infakt-go-sdk/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/przemekperon/infakt-go-sdk/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/przemekperon/infakt-go-sdk/releases/tag/v1.0.0
 [0.2.0]: https://github.com/przemekperon/infakt-go-sdk/releases/tag/v0.2.0
 [0.1.1]: https://github.com/przemekperon/infakt-go-sdk/releases/tag/v0.1.1
 [0.1.0]: https://github.com/przemekperon/infakt-go-sdk/releases/tag/v0.1.0
