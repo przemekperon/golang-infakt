@@ -30,7 +30,9 @@ Out of scope:
 
 ## Supported Versions
 
-While this module is pre-1.0, only the latest minor release of the `v0.x` line receives security fixes. Older minor versions are not patched; please upgrade to the most recent release. Once `v1.0.0` is published this policy will be updated.
+Only the latest minor release of the `v1.x` line receives security fixes.
+The `v0.x` line and older minor releases are no longer patched. Please
+upgrade to the most recent release.
 
 ## Handling API Keys
 

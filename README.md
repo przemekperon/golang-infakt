@@ -29,7 +29,7 @@ Go client library for the [inFakt API v3](https://www.infakt.pl/) — a Polish i
 ## Installation
 
 ```bash
-go get github.com/przemekperon/infakt-go-sdk
+go get github.com/przemekperon/infakt-go-sdk@v1.0.0
 ```
 
 ## Documentation
@@ -164,10 +164,10 @@ clients, _, _ := client.Clients.List(ctx, &infakt.ClientEntityListOptions{
 
 Every service method takes a `context.Context` as its first argument. Cancelling the context — or letting its deadline expire — aborts the in-flight HTTP request and any pending retry wait, and returns the context error to the caller. This is the recommended way to apply per-call timeouts on top of the HTTP client's own timeout.
 
-## Migrating to 0.3.0
+## Migrating to 1.0.0
 
-This is a minor release with public API and behavior changes under the module's
-v0 versioning policy. Use typed `CreateWithRequest` and `UpdateWithRequest`
+This is the first stable release and includes API and behavior changes since
+`v0.2.0`. Use typed `CreateWithRequest` and `UpdateWithRequest`
 methods on `Invoices`, `Clients`, and `BankAccounts`. The model-based methods
 are deprecated; legacy `Invoices.Update` returns a local migration error.
 
@@ -248,9 +248,9 @@ Response extensions are `Extensions.Payments *PaymentExtension` and
 `Extensions.Shares *ShareExtension`, with nullable links and share validity.
 Legacy `PaymentOnline` is deprecated and is absent from the typed write DTO.
 
-Get and Update accept an invoice UUID or numeric ID as a string, e.g. `"999"`.
-Action and PDF endpoint paths are unchanged; consult each method for its
-accepted identifiers.
+`Invoices.Get` accepts a canonical invoice UUID or a numeric ID as a string,
+e.g. `"999"`, and rejects other input before sending a request. Consult each
+method for the identifiers accepted by update, action, and PDF endpoints.
 
 Only GET/HEAD requests retry HTTP 429 or 5xx, excluding PDF downloads: rendering
 a PDF can mark a draft as printed and consume its print limit. A failed write may already have
@@ -258,6 +258,9 @@ been applied. Reconcile its remote outcome before deciding to retry manually;
 do not automatically repeat creation or email actions in application code.
 There is no exactly-once guarantee. Retries recreate replayable bodies; a body
 without `GetBody` stops retries and preserves the original API response.
+
+An invalid custom URL set with `WithBaseURL` now causes requests to fail
+locally instead of falling back to the production API.
 
 Redirects are allowed only within the same origin (scheme, hostname and
 effective port), and HTTPS-to-HTTP redirects are rejected. `WithHTTPClient`
@@ -268,7 +271,9 @@ after in-flight calls finish; concurrent `Close` remains outside the contract.
 
 ## Versioning
 
-This module follows [Semantic Versioning](https://semver.org/). While the major version is `0` (v0.x), the public API may change in backwards-incompatible ways between minor releases. Pin a specific version in your `go.mod` and consult [CHANGELOG.md](CHANGELOG.md) before upgrading.
+This module follows [Semantic Versioning](https://semver.org/). Starting with
+`v1.0.0`, breaking public API changes require a new major version. Consult
+[CHANGELOG.md](CHANGELOG.md) before upgrading.
 
 ## Testing
 
