@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -45,6 +44,7 @@ const (
 // `defer client.Close()` after construction.
 type Client struct {
 	baseURL    *url.URL
+	baseURLErr error
 	apiKey     string
 	httpClient *http.Client
 	userAgent  string
@@ -85,17 +85,39 @@ type Option func(*Client)
 // [Client] at a mock or staging server during tests; production code should
 // rely on the default URL ("https://api.infakt.pl").
 //
-// If baseURL fails to parse, the existing default is preserved. Pair with
+// The URL must be absolute, use the http or https scheme, and include a host.
+// An invalid URL is not silently replaced by production: requests fail with a
+// configuration error before anything is sent. Options apply in order, so a
+// later valid [WithBaseURL] clears an earlier error, while a later invalid one
+// prevents requests even when an earlier URL was valid. Pair with
 // [WithHTTPClient] to fully customize transport behavior. To target the
 // official inFakt sandbox, prefer [WithSandbox] over passing the URL
 // manually.
 func WithBaseURL(baseURL string) Option {
 	return func(c *Client) {
-		u, err := url.Parse(baseURL)
-		if err == nil {
-			c.baseURL = u
+		u, err := parseBaseURL(baseURL)
+		if err != nil {
+			c.baseURL = nil
+			c.baseURLErr = err
+			return
 		}
+		c.baseURL = u
+		c.baseURLErr = nil
 	}
+}
+
+func parseBaseURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("infakt: invalid base URL %q: %w", rawURL, err)
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return nil, fmt.Errorf("infakt: invalid base URL %q: scheme must be http or https", rawURL)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("infakt: invalid base URL %q: host is required", rawURL)
+	}
+	return u, nil
 }
 
 // WithSandbox points the [Client] at the inFakt sandbox environment
@@ -191,7 +213,10 @@ func NewClient(apiKey string, opts ...Option) *Client {
 	userCheckRedirect := httpClient.CheckRedirect
 	// SDK requests start at baseURL. Keep its origin outside the mutable
 	// request history passed to user callbacks throughout a redirect chain.
-	origin := *c.baseURL
+	var origin url.URL
+	if c.baseURL != nil {
+		origin = *c.baseURL
+	}
 	httpClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) == 0 || req.URL == nil || !sameOrigin(&origin, req.URL) {
 			return errors.New("infakt: redirect to a different origin is not allowed")
@@ -237,8 +262,22 @@ func (c *Client) Close() {
 	}
 }
 
+// validateBaseURL reports a configuration error recorded by [WithBaseURL].
+func (c *Client) validateBaseURL() error {
+	if c.baseURLErr != nil {
+		return c.baseURLErr
+	}
+	if c.baseURL == nil {
+		return errors.New("infakt: base URL is not configured")
+	}
+	return nil
+}
+
 // newRequest creates an API request.
 func (c *Client) newRequest(ctx context.Context, method, path string, body interface{}) (*http.Request, error) {
+	if err := c.validateBaseURL(); err != nil {
+		return nil, err
+	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
@@ -380,6 +419,9 @@ func retryAllowed(req *http.Request, status int) bool {
 // GetBody a consumed body cannot be replayed, so the original response is
 // returned for normal API error handling instead of retrying it.
 func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
+	if err := c.validateBaseURL(); err != nil {
+		return nil, err
+	}
 	wait := initialRetryWait
 	rateRetried := false
 	for attempt := 0; ; attempt++ {
@@ -411,18 +453,32 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 			(req.Body != nil && req.Body != http.NoBody && req.GetBody == nil) {
 			return resp, nil
 		}
-		delay := wait
+		var delay time.Duration
+		retryAfter, hasRetryAfter := parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now())
 		if resp.StatusCode == http.StatusTooManyRequests {
 			if rateRetried {
 				return resp, nil
 			}
 			rateRetried = true
-			delay = parseRetryAfter(resp.Header.Get("Retry-After"))
-			if delay > maxRetryAfterWait {
-				delay = maxRetryAfterWait
+			if hasRetryAfter {
+				if retryAfter > maxRetryAfterWait {
+					return resp, nil
+				}
+				delay = retryAfter
+			} else {
+				delay = parseRetryAfter(resp.Header.Get("Retry-After"))
 			}
 		} else {
+			backoff := wait
 			wait *= 2
+			if hasRetryAfter {
+				if retryAfter > maxRetryAfterWait {
+					return resp, nil
+				}
+				delay = retryAfter
+			} else {
+				delay = backoff
+			}
 		}
 		_ = resp.Body.Close()
 		timer := time.NewTimer(delay)
@@ -435,21 +491,61 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 	}
 }
 
-// parseRetryAfter parses the Retry-After header value into a duration.
-func parseRetryAfter(val string) time.Duration {
+// parseRetryAfterHeader parses an RFC 9110 Retry-After value, which is either
+// delay-seconds or an HTTP-date. The bool reports whether the value was valid.
+// Values above maxRetryAfterWait are represented as maxRetryAfterWait plus one
+// second because callers only need to distinguish waits within the limit.
+func parseRetryAfterHeader(val string, now time.Time) (time.Duration, bool) {
+	val = strings.TrimSpace(val)
 	if val == "" {
+		return 0, false
+	}
+
+	allDigits := true
+	for i := 0; i < len(val); i++ {
+		if val[i] < '0' || val[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return parseDelaySeconds(val), true
+	}
+
+	retryAt, err := http.ParseTime(val)
+	if err != nil {
+		return 0, false
+	}
+	delay := retryAt.Sub(now)
+	if delay < 0 {
+		return 0, true
+	}
+	return delay, true
+}
+
+func parseDelaySeconds(val string) time.Duration {
+	maxSeconds := int64(maxRetryAfterWait / time.Second)
+	var seconds int64
+	for i := 0; i < len(val); i++ {
+		digit := int64(val[i] - '0')
+		if seconds > (maxSeconds-digit)/10 {
+			return maxRetryAfterWait + time.Second
+		}
+		seconds = seconds*10 + digit
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// parseRetryAfter parses the Retry-After header value into a duration. A
+// missing or invalid value falls back to one second and values above the wait
+// limit are capped at maxRetryAfterWait.
+func parseRetryAfter(val string) time.Duration {
+	delay, ok := parseRetryAfterHeader(val, time.Now())
+	if !ok {
 		return time.Second
 	}
-
-	if seconds, err := strconv.Atoi(val); err == nil {
-		if seconds <= 0 {
-			return 0
-		}
-		if seconds > int(maxRetryAfterWait/time.Second) {
-			return maxRetryAfterWait
-		}
-		return time.Duration(seconds) * time.Second
+	if delay > maxRetryAfterWait {
+		return maxRetryAfterWait
 	}
-
-	return time.Second
+	return delay
 }

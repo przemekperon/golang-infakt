@@ -576,3 +576,226 @@ func TestRedirectHistoryMutationCannotChangeOrigin(t *testing.T) {
 		t.Fatalf("source requests=%d target requests=%d callbacks=%d", sourceCalls, targetCalls, callbacks)
 	}
 }
+
+func TestBaseURLValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"relative", "api.example.com"},
+		{"scheme relative", "//api.example.com"},
+		{"unsupported scheme", "ftp://api.example.com"},
+		{"non-http opaque", "mailto:user@example.com"},
+		{"missing host http", "http://"},
+		{"missing host https path", "https:///v3"},
+		{"missing hostname port", "http://:8080"},
+		{"spaces", "http://exa mple.com"},
+		{"malformed", "http://[::1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int32
+			c := newTestClient("fake-key", WithBaseURL(tc.raw), WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				atomic.AddInt32(&calls, 1)
+				return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{}`))), nil
+			})}))
+			defer c.Close()
+
+			if _, err := c.newRequest(context.Background(), http.MethodGet, "/v3/vat_rates.json", nil); err == nil {
+				t.Fatalf("newRequest accepted invalid base URL %q", tc.raw)
+			}
+			// Even a prebuilt request must not reach the transport with an
+			// invalid client base URL configured.
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.invalid/test", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.do(req, nil); err == nil {
+				t.Fatalf("do accepted invalid base URL %q", tc.raw)
+			}
+			if atomic.LoadInt32(&calls) != 0 {
+				t.Fatalf("transport called %d times", calls)
+			}
+		})
+	}
+}
+
+func TestBaseURLOptionOrder(t *testing.T) {
+	c := newTestClient("fake-key", WithBaseURL("://bad"), WithBaseURL("http://127.0.0.1:4321"))
+	defer c.Close()
+	req, err := c.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil)
+	if err != nil {
+		t.Fatalf("later valid URL did not override error: %v", err)
+	}
+	if req.URL.Scheme != "http" || req.URL.Host != "127.0.0.1:4321" || req.URL.Path != "/v3/test.json" {
+		t.Fatalf("unexpected URL %s", req.URL)
+	}
+
+	invalidLast := newTestClient("fake-key", WithBaseURL("http://127.0.0.1:4321"), WithBaseURL("ftp://example.com"))
+	defer invalidLast.Close()
+	if _, err := invalidLast.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil); err == nil {
+		t.Fatal("later invalid URL did not override earlier valid URL")
+	}
+
+	validAgain := newTestClient("fake-key", WithBaseURL("://bad"), WithBaseURL("ftp://example.com"), WithBaseURL("http://127.0.0.1:4321"))
+	defer validAgain.Close()
+	if _, err := validAgain.newRequest(context.Background(), http.MethodGet, "/v3/test.json", nil); err != nil {
+		t.Fatalf("final valid URL did not clear error: %v", err)
+	}
+}
+
+func TestParseRetryAfterHeader(t *testing.T) {
+	now := time.Date(2026, time.January, 2, 3, 4, 5, 0, time.UTC)
+	future := now.Add(15 * time.Second).UTC().Format(http.TimeFormat)
+	past := now.Add(-time.Minute).UTC().Format(http.TimeFormat)
+	for _, tc := range []struct {
+		name      string
+		val       string
+		want      time.Duration
+		ok        bool
+		overLimit bool
+	}{
+		{name: "empty", val: ""},
+		{name: "invalid", val: "not-a-date"},
+		{name: "negative", val: "-1"},
+		{name: "fraction", val: "1.5"},
+		{name: "plus sign", val: "+5"},
+		{name: "zero", val: "0", ok: true},
+		{name: "seconds", val: "5", want: 5 * time.Second, ok: true},
+		{name: "trimmed", val: " 5 ", want: 5 * time.Second, ok: true},
+		{name: "limit", val: "60", want: maxRetryAfterWait, ok: true},
+		{name: "over limit", val: "61", ok: true, overLimit: true},
+		{name: "huge seconds", val: "999999999999999999999999", ok: true, overLimit: true},
+		{name: "future date", val: future, want: 15 * time.Second, ok: true},
+		{name: "past date", val: past, ok: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := parseRetryAfterHeader(tc.val, now)
+			if ok != tc.ok {
+				t.Fatalf("ok=%v want %v", ok, tc.ok)
+			}
+			if !tc.ok {
+				return
+			}
+			if tc.overLimit {
+				if got <= maxRetryAfterWait {
+					t.Fatalf("got %v, want over limit", got)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRetryAfterHonoredForRetryableReads(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		header func() string
+	}{
+		{name: "429 seconds zero", status: http.StatusTooManyRequests, header: func() string { return "0" }},
+		{name: "429 past date", status: http.StatusTooManyRequests, header: func() string {
+			return time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+		}},
+		{name: "503 seconds zero", status: http.StatusServiceUnavailable, header: func() string { return "0" }},
+		{name: "503 past date", status: http.StatusServiceUnavailable, header: func() string {
+			return time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+		}},
+		{name: "500 past date", status: http.StatusInternalServerError, header: func() string {
+			return time.Now().Add(-time.Minute).UTC().Format(http.TimeFormat)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					resp := regressionResponse(r, tc.status, io.NopCloser(strings.NewReader(`{"error":"retry me"}`)))
+					resp.Header.Set("Retry-After", tc.header())
+					return resp, nil
+				}
+				return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{"ok":true}`))), nil
+			})}))
+			defer c.Close()
+			req, _ := c.newRequest(context.Background(), http.MethodGet, "/test", nil)
+			if err := c.do(req, nil); err != nil {
+				t.Fatalf("retry failed: %v", err)
+			}
+			if calls != 2 {
+				t.Fatalf("calls=%d want 2", calls)
+			}
+		})
+	}
+}
+
+func TestRetryAfterBeyondLimitReturnsOriginalResponse(t *testing.T) {
+	longSeconds := "61"
+	longDate := time.Now().Add(2 * time.Minute).UTC().Format(http.TimeFormat)
+	for _, tc := range []struct {
+		name   string
+		status int
+		header string
+	}{
+		{name: "503 seconds", status: http.StatusServiceUnavailable, header: longSeconds},
+		{name: "503 date", status: http.StatusServiceUnavailable, header: longDate},
+		{name: "429 seconds", status: http.StatusTooManyRequests, header: longSeconds},
+		{name: "429 date", status: http.StatusTooManyRequests, header: longDate},
+		{name: "500 seconds", status: http.StatusInternalServerError, header: longSeconds},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				resp := regressionResponse(r, tc.status, io.NopCloser(strings.NewReader(`{"error":"original"}`)))
+				resp.Header.Set("Retry-After", tc.header)
+				return resp, nil
+			})}))
+			defer c.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			req, _ := c.newRequest(ctx, http.MethodGet, "/test", nil)
+			err := c.do(req, nil)
+			var apiErr *ErrorResponse
+			if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.status || apiErr.Message != "original" {
+				t.Fatalf("expected original API response, got %v", err)
+			}
+			if calls != 1 {
+				t.Fatalf("calls=%d want 1", calls)
+			}
+		})
+	}
+}
+
+func TestRetryAfterNeverRetriesWritesOrPDF(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+		for _, kind := range []string{"write", "pdf"} {
+			t.Run(strings.Join([]string{http.StatusText(status), kind}, "/"), func(t *testing.T) {
+				var calls int32
+				c := newTestClient("fake-key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+					atomic.AddInt32(&calls, 1)
+					resp := regressionResponse(r, status, io.NopCloser(strings.NewReader(`{"error":"ambiguous"}`)))
+					resp.Header.Set("Retry-After", "0")
+					return resp, nil
+				})}))
+				defer c.Close()
+				var err error
+				if kind == "pdf" {
+					_, err = c.Invoices.GetPDF(context.Background(), "test", "", "")
+				} else {
+					req, _ := c.newRequest(context.Background(), http.MethodPost, "/v3/clients.json", map[string]string{"name": "x"})
+					err = c.do(req, nil)
+				}
+				var apiErr *ErrorResponse
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != status {
+					t.Fatalf("expected original API error, got %v", err)
+				}
+				if atomic.LoadInt32(&calls) != 1 {
+					t.Fatalf("calls=%d want 1", calls)
+				}
+			})
+		}
+	}
+}
