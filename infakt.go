@@ -123,6 +123,9 @@ func parseBaseURL(rawURL string) (*url.URL, error) {
 	if u.Hostname() == "" {
 		return nil, errors.New("infakt: invalid base URL: host is required")
 	}
+	if _, err := url.QueryUnescape(u.RawQuery); err != nil {
+		return nil, errInvalidQuery
+	}
 	return u, nil
 }
 
@@ -292,9 +295,6 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body inter
 	if err != nil {
 		return nil, fmt.Errorf("infakt: invalid path %q: %w", path, err)
 	}
-	if err := validateQueryEncoding(u.RawQuery); err != nil {
-		return nil, err
-	}
 
 	var buf io.Reader
 	if body != nil {
@@ -431,11 +431,6 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 	if err := c.validateBaseURL(); err != nil {
 		return nil, err
 	}
-	if req.URL != nil {
-		if err := validateQueryEncoding(req.URL.RawQuery); err != nil {
-			return nil, err
-		}
-	}
 	wait := initialRetryWait
 	rateRetried := false
 	for attempt := 0; ; attempt++ {
@@ -492,13 +487,6 @@ func (c *Client) executeWithRetry(req *http.Request) (*http.Response, error) {
 		case <-timer.C:
 		}
 	}
-}
-
-func validateQueryEncoding(rawQuery string) error {
-	if _, err := url.QueryUnescape(rawQuery); err != nil {
-		return errInvalidQuery
-	}
-	return nil
 }
 
 // parseRetryAfterHeader parses an RFC 9110 Retry-After value, which is either

@@ -811,78 +811,49 @@ func TestRetryAfterNeverRetriesWritesOrPDF(t *testing.T) {
 	}
 }
 
-func TestMalformedQueryEncodingRejectedBeforeSend(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		rawQuery string
-	}{
-		{name: "bad escape", rawQuery: "token=fake-secret%zz"},
-		{name: "truncated escape", rawQuery: "token=fake-secret%2"},
-		{name: "trailing percent", rawQuery: "token=fake-secret%"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var calls int32
-			c := newTestClient("fake-key",
-				WithBaseURL("http://example.invalid"),
-				WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
-					atomic.AddInt32(&calls, 1)
-					return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{}`))), nil
-				})}),
-			)
-			defer c.Close()
-
-			_, err := c.newRequest(context.Background(), http.MethodGet, "/v3/test.json?"+tc.rawQuery, nil)
-			if !errors.Is(err, errInvalidQuery) {
-				t.Fatalf("newRequest error = %v, want fixed query error", err)
-			}
-			for _, leaked := range []string{tc.rawQuery, "fake-secret", "%zz", "%2"} {
-				if strings.Contains(err.Error(), leaked) {
-					t.Fatalf("newRequest error leaked %q: %v", leaked, err)
-				}
-			}
-
-			req, reqErr := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.invalid/v3/test.json", nil)
-			if reqErr != nil {
-				t.Fatal(reqErr)
-			}
-			req.URL.RawQuery = tc.rawQuery
-			err = c.do(req, nil)
-			if !errors.Is(err, errInvalidQuery) {
-				t.Fatalf("do error = %v, want fixed query error", err)
-			}
-			if strings.Contains(err.Error(), "fake-secret") {
-				t.Fatalf("do error leaked value: %v", err)
-			}
-			if atomic.LoadInt32(&calls) != 0 {
-				t.Fatalf("transport called %d times", calls)
-			}
-		})
-	}
-}
-
-func TestQueryValidationAcceptsSemicolon(t *testing.T) {
+func TestMalformedBaseURLQueryRejectedBeforeSend(t *testing.T) {
 	var calls int32
-	var gotQuery string
-	c := newTestClient("fake-key",
-		WithBaseURL("http://example.invalid"),
+	c := NewClient("fake-key",
+		WithRateLimit(0),
+		WithBaseURL("https://example.test?foo=%GG"),
 		WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
 			atomic.AddInt32(&calls, 1)
-			gotQuery = r.URL.RawQuery
 			return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{}`))), nil
 		})}),
 	)
 	defer c.Close()
 
-	const rawQuery = "filter=active;sort=name"
-	req, err := c.newRequest(context.Background(), http.MethodGet, "/v3/test.json?"+rawQuery, nil)
-	if err != nil {
-		t.Fatalf("semicolon query rejected: %v", err)
+	_, _, err := c.Invoices.List(context.Background(), nil)
+	if !errors.Is(err, errInvalidQuery) {
+		t.Fatalf("List error = %v, want fixed query error", err)
 	}
-	if err := c.do(req, nil); err != nil {
-		t.Fatalf("request failed: %v", err)
+	for _, leaked := range []string{"foo=%GG", "%GG"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Fatalf("List error leaked %q: %v", leaked, err)
+		}
 	}
-	if atomic.LoadInt32(&calls) != 1 || gotQuery != rawQuery {
-		t.Fatalf("calls=%d query=%q", calls, gotQuery)
+	if atomic.LoadInt32(&calls) != 0 {
+		t.Fatalf("transport called %d times", calls)
+	}
+}
+
+func TestBaseURLQueryAcceptsSemicolon(t *testing.T) {
+	var calls int32
+	c := NewClient("fake-key",
+		WithRateLimit(0),
+		WithBaseURL("https://example.test?filter=active;sort=name"),
+		WithHTTPClient(&http.Client{Transport: regressionTransport(func(r *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&calls, 1)
+			return regressionResponse(r, http.StatusOK, io.NopCloser(strings.NewReader(`{"entities":[]}`))), nil
+		})}),
+	)
+	defer c.Close()
+
+	if _, _, err := c.Invoices.List(context.Background(), nil); err != nil {
+		t.Fatalf("semicolon base URL rejected: %v", err)
+	}
+	if atomic.LoadInt32(&calls) != 1 {
+		t.Fatalf("calls=%d want 1", calls)
 	}
 }
 
