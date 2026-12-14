@@ -167,8 +167,12 @@ func (s *ProductService) Get(ctx context.Context, id int64) (*Product, error) {
 }
 
 // Create creates a new [Product] from the supplied [ProductRequest] and
-// returns the server-assigned record (with ID and computed totals).
+// returns the server-assigned record (with ID and computed totals). A nil
+// req is rejected locally before any request is sent.
 func (s *ProductService) Create(ctx context.Context, req *ProductRequest) (*Product, error) {
+	if req == nil {
+		return nil, fmt.Errorf("infakt: request must not be nil")
+	}
 	path := fmt.Sprintf("/%s/products.json", apiVersion)
 
 	httpReq, err := s.client.newRequest(ctx, http.MethodPost, path, &productWriteRoot{Product: req})
@@ -185,9 +189,13 @@ func (s *ProductService) Create(ctx context.Context, req *ProductRequest) (*Prod
 }
 
 // Update updates an existing [Product] using a partial [ProductRequest].
+// A nil req is rejected locally before any request is sent.
 // Returns [ErrNotFound] (wrapped in an [*ErrorResponse]) if no product
 // exists with that ID.
 func (s *ProductService) Update(ctx context.Context, id int64, req *ProductRequest) (*Product, error) {
+	if req == nil {
+		return nil, fmt.Errorf("infakt: request must not be nil")
+	}
 	path := fmt.Sprintf("/%s/products/%d.json", apiVersion, id)
 
 	httpReq, err := s.client.newRequest(ctx, http.MethodPut, path, &productWriteRoot{Product: req})

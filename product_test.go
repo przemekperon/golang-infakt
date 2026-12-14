@@ -123,6 +123,48 @@ func TestProductService_Update(t *testing.T) {
 	}
 }
 
+func TestProductService_CreateNilRequestSendsNoRequest(t *testing.T) {
+	var requests int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		t.Errorf("unexpected %s %s for nil request", r.Method, r.URL.Path)
+	}))
+	defer ts.Close()
+
+	c := newTestClient("key", WithBaseURL(ts.URL))
+	product, err := c.Products.Create(context.Background(), nil)
+	if err == nil {
+		t.Fatal("expected error for nil request")
+	}
+	if product != nil {
+		t.Errorf("expected nil product, got %+v", product)
+	}
+	if requests != 0 {
+		t.Errorf("expected 0 HTTP requests, got %d", requests)
+	}
+}
+
+func TestProductService_UpdateNilRequestSendsNoRequest(t *testing.T) {
+	var requests int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		t.Errorf("unexpected %s %s for nil request", r.Method, r.URL.Path)
+	}))
+	defer ts.Close()
+
+	c := newTestClient("key", WithBaseURL(ts.URL))
+	product, err := c.Products.Update(context.Background(), 10, nil)
+	if err == nil {
+		t.Fatal("expected error for nil request")
+	}
+	if product != nil {
+		t.Errorf("expected nil product, got %+v", product)
+	}
+	if requests != 0 {
+		t.Errorf("expected 0 HTTP requests, got %d", requests)
+	}
+}
+
 func TestProductService_Delete(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodDelete {
