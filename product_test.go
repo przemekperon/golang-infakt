@@ -3,6 +3,7 @@ package infakt
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -123,45 +124,37 @@ func TestProductService_Update(t *testing.T) {
 	}
 }
 
-func TestProductService_CreateNilRequestSendsNoRequest(t *testing.T) {
-	var requests int
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		t.Errorf("unexpected %s %s for nil request", r.Method, r.URL.Path)
-	}))
-	defer ts.Close()
+func TestProductService_NilRequestSendsNoRequest(t *testing.T) {
+	ctx := context.Background()
+	var requested bool
+	c := newTestClient("key", WithHTTPClient(&http.Client{Transport: regressionTransport(func(*http.Request) (*http.Response, error) {
+		requested = true
+		return nil, errors.New("unexpected request")
+	})}))
+	defer c.Close()
 
-	c := newTestClient("key", WithBaseURL(ts.URL))
-	product, err := c.Products.Create(context.Background(), nil)
-	if err == nil {
-		t.Fatal("expected error for nil request")
+	tests := []struct {
+		name string
+		call func() (*Product, error)
+	}{
+		{name: "Create", call: func() (*Product, error) { return c.Products.Create(ctx, nil) }},
+		{name: "Update", call: func() (*Product, error) { return c.Products.Update(ctx, 10, nil) }},
 	}
-	if product != nil {
-		t.Errorf("expected nil product, got %+v", product)
-	}
-	if requests != 0 {
-		t.Errorf("expected 0 HTTP requests, got %d", requests)
-	}
-}
 
-func TestProductService_UpdateNilRequestSendsNoRequest(t *testing.T) {
-	var requests int
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		t.Errorf("unexpected %s %s for nil request", r.Method, r.URL.Path)
-	}))
-	defer ts.Close()
-
-	c := newTestClient("key", WithBaseURL(ts.URL))
-	product, err := c.Products.Update(context.Background(), 10, nil)
-	if err == nil {
-		t.Fatal("expected error for nil request")
-	}
-	if product != nil {
-		t.Errorf("expected nil product, got %+v", product)
-	}
-	if requests != 0 {
-		t.Errorf("expected 0 HTTP requests, got %d", requests)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requested = false
+			product, err := tt.call()
+			if err == nil {
+				t.Fatal("expected error for nil request")
+			}
+			if product != nil {
+				t.Errorf("expected nil product, got %+v", product)
+			}
+			if requested {
+				t.Error("nil request reached the transport")
+			}
+		})
 	}
 }
 

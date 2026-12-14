@@ -44,13 +44,7 @@ type ListOptions struct {
 // every List response. It is paired with the entity slice; together they
 // allow callers to drive offset/limit pagination loops using
 // [ListOptions.Offset], [ListOptions.Limit], [MetaInfo.TotalCount], and
-// the entity slice itself.
-//
-// The raw Next and Previous URLs are returned from the API unchanged.
-// The API can populate Next even on the last or an empty page, so a
-// non-empty [MetaInfo.Next] does not by itself mean another page exists;
-// do not rely on it to detect the end of pagination. See also
-// [ListOptions].
+// the entity slice itself. See also [ListOptions].
 type MetaInfo struct {
 	// Count is the number of entities returned in the current page.
 	Count int `json:"count"`
@@ -63,8 +57,7 @@ type MetaInfo struct {
 	// Treat it as opaque; the SDK does not parse it.
 	Next string `json:"next"`
 	// Previous is the raw cursor URL returned by the API for the previous
-	// page, or the empty string when on the first page. As with
-	// [MetaInfo.Next], treat the value as opaque.
+	// page. Treat it as opaque; the SDK does not parse it.
 	Previous string `json:"previous"`
 }
 
