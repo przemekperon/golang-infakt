@@ -29,7 +29,7 @@ Go client library for the [inFakt API v3](https://www.infakt.pl/) — a Polish i
 ## Installation
 
 ```bash
-go get github.com/przemekperon/infakt-go-sdk@v1.0.0
+go get github.com/przemekperon/infakt-go-sdk@v1.0.1
 ```
 
 ## Documentation

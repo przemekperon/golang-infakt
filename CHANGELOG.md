@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
+### Changed
+
+- CI runs tests on Ubuntu and Windows and cross-compiles for macOS on both
+  arm64 and amd64, avoiding failures from hosted macOS runner capacity
+  constraints.
+
 ## [1.0.0] - 2026-12-14
 
 ### Breaking changes and migration
