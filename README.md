@@ -8,12 +8,12 @@
 
 Go client library for the [inFakt API v3](https://www.infakt.pl/) — a Polish invoicing and accounting service.
 
-## Features
-
 ## Related projects
 
 - [nbp-exchange-rates-golang](https://github.com/przemekperon/nbp-exchange-rates-golang) - Go client for NBP exchange rates and gold prices.
 - [infakt-dnu-r-raport](https://github.com/przemekperon/infakt-dnu-r-raport) - CLI that uses this SDK and NBP rates to prepare a draft DNU-R report.
+
+## Features
 
 - Full CRUD support for invoices, clients, and products
 - Bank account CRUD; read-only VAT rates, GTU codes, and cost invoices (faktury kosztowe)
